@@ -1,0 +1,139 @@
+#!/usr/bin/env zsh
+# run-implementor — Assembles the implementor prompt and runs N sequential Codex sessions.
+#
+# Usage:
+#   ./.initial-conversion-impl/run-implementor                      # Default: 5 turns
+#   ./.initial-conversion-impl/run-implementor --turns-override 3   # Override turn count
+#   ./.initial-conversion-impl/run-implementor --dry-run            # Assemble prompt, write to file, don't run Codex
+
+set -uo pipefail
+# NOTE: No -e (errexit). We handle errors per-turn so one failed session doesn't kill the batch.
+
+# --- Resolve paths relative to this script's actual location ---
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# This script lives at .initial-conversion-impl/run-implementor
+# IMPL_DIR is the root of the conversion implementation directory
+IMPL_DIR="$SCRIPT_DIR"
+TEMPLATE_DIR="$IMPL_DIR/templates"
+CURRENT_DIR="$IMPL_DIR/current"
+SESSION_DIR="$CURRENT_DIR/sessions"
+
+# Load config (provides PHASE_DOC, CODEX_MODEL, DEFAULT_TURNS, PROJECT_ROOT)
+source "$IMPL_DIR/loop-config.env"
+
+# --- Parse args ---
+TURNS=$DEFAULT_TURNS
+DRY_RUN=false
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --turns-override) TURNS="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    *) echo "Unknown arg: $1"; exit 1 ;;
+  esac
+done
+
+# --- Ensure directories exist ---
+mkdir -p "$SESSION_DIR"
+
+# --- Assemble prompt from template files with section markers ---
+# Sources:
+#   templates/implementor-intro.md        (static)
+#   plans/phases/<current phase>          (from PHASE_DOC in config)
+#   current/progress-log.md              (phase-scoped, rewritten each phase)
+#   decision-log.md                      (project-scoped, persists across phases)
+#   current/questions-log.md             (phase-scoped)
+#   templates/implementor-exit.md        (static)
+assemble_prompt() {
+  cat "$TEMPLATE_DIR/implementor-intro.md"
+  echo ""
+  echo "<!-- === PHASE DOC === -->"
+  echo ""
+  cat "$IMPL_DIR/$PHASE_DOC"
+  echo ""
+  echo "<!-- === PROGRESS LOG === -->"
+  echo ""
+  cat "$CURRENT_DIR/progress-log.md"
+  echo ""
+  echo "<!-- === DECISION LOG === -->"
+  echo ""
+  cat "$IMPL_DIR/decision-log.md"
+  echo ""
+  echo "<!-- === QUESTIONS LOG === -->"
+  echo ""
+  cat "$CURRENT_DIR/questions-log.md"
+  echo ""
+  echo "<!-- === EXIT INSTRUCTIONS === -->"
+  echo ""
+  cat "$TEMPLATE_DIR/implementor-exit.md"
+}
+
+# --- Dry run: write assembled prompt to file and exit ---
+if $DRY_RUN; then
+  DRY_RUN_FILE="$CURRENT_DIR/dry-run-prompt-$(date +%s).md"
+  assemble_prompt > "$DRY_RUN_FILE"
+  echo "Dry run complete. Assembled prompt written to:"
+  echo "  $DRY_RUN_FILE"
+  echo ""
+  echo "Prompt size: $(wc -c < "$DRY_RUN_FILE" | tr -d ' ') bytes, $(wc -l < "$DRY_RUN_FILE" | tr -d ' ') lines"
+  exit 0
+fi
+
+# --- Read or init global turn counter ---
+COUNTER_FILE="$IMPL_DIR/.turn-counter"
+if [[ -f "$COUNTER_FILE" ]]; then
+  GLOBAL_TURN=$(cat "$COUNTER_FILE")
+else
+  GLOBAL_TURN=0
+fi
+
+# --- Run turns ---
+for ((i=1; i<=TURNS; i++)); do
+  GLOBAL_TURN=$((GLOBAL_TURN + 1))
+  echo "$GLOBAL_TURN" > "$COUNTER_FILE"
+
+  BATCH_NUM=$(printf "%02d" $i)
+  SESSION_LOG="$SESSION_DIR/${BATCH_NUM}-$(date +%s).log"
+
+  echo ""
+  echo "================================================================"
+  echo "  Turn $GLOBAL_TURN (batch $i/$TURNS)"
+  echo "================================================================"
+  echo ""
+
+  # Assemble the prompt fresh each turn (logs may have been updated by prior turn)
+  PROMPT=$(assemble_prompt)
+
+  # Run Codex via stdin (prompt is positional-or-stdin, stdin is correct for large prompts)
+  # --full-auto: no approval prompts, workspace-write sandbox
+  # -C: set working directory to project root
+  echo "$PROMPT" | codex exec \
+    --model "$CODEX_MODEL" \
+    --full-auto \
+    -C "$PROJECT_ROOT" \
+    - \
+    2>&1 | tee "$SESSION_LOG"
+
+  # In zsh: pipestatus[1]=echo, pipestatus[2]=codex, pipestatus[3]=tee
+  CODEX_EXIT=${pipestatus[2]}
+
+  if [[ $CODEX_EXIT -ne 0 ]]; then
+    echo ""
+    echo "WARNING: Codex session exited with code $CODEX_EXIT (turn $GLOBAL_TURN)"
+    echo "Continuing to next turn..."
+    echo ""
+  fi
+
+  # Auto-commit (from project root)
+  cd "$PROJECT_ROOT"
+  git add -A
+  git commit -m "implementor turn $GLOBAL_TURN" --allow-empty 2>/dev/null || true
+
+  echo ""
+  echo "=== Turn $GLOBAL_TURN complete ==="
+done
+
+echo ""
+echo "================================================================"
+echo "  Batch complete. $TURNS turns executed."
+echo "  Global turn counter: $GLOBAL_TURN"
+echo "================================================================"

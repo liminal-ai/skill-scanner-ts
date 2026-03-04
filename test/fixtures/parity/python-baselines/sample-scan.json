@@ -1,0 +1,19 @@
+{
+	"skill_name": "sample-skill",
+	"findings": [
+		{
+			"rule_id": "RULE_A",
+			"severity": "HIGH",
+			"category": "command_injection",
+			"file_path": "./scripts/main.py",
+			"line_number": 12
+		},
+		{
+			"rule_id": "RULE_B",
+			"severity": "LOW",
+			"category": "social_engineering",
+			"file_path": null,
+			"line_number": null
+		}
+	]
+}
